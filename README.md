@@ -2,6 +2,8 @@
 
 AWS Basic 支持计划调不了 Support API。这个项目在 Lambda 里用 Amazon Bedrock AgentCore Browser 和 Playwright 操作 Support Center 页面，自动开一个 **Account and billing → Account → Security** 工单（用于联系 AWS CIRT）。界面一变就不提交，并发邮件转人工。
 
+> **只想用 AgentCore Browser 开单、关单，不要 Lambda、DynamoDB、SNS 这一套？** 看 [docs/BROWSER_ONLY.md](docs/BROWSER_ONLY.md)：里面有数据流、每一步的页面动作、最小代码、IAM 权限，以及调用方要自己处理的去重和重试。
+
 ## Architecture
 
 主链路：`调用方（异步 Invoke）→ Lambda → STS AssumeRole → 控制台联合登录 → AgentCore Browser (Playwright over CDP) → Support Center 页面`
