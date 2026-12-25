@@ -1,10 +1,92 @@
 # support-case-bot
 
-AWS Basic 支持计划调不了 Support API。这个项目在 Lambda 里用 Amazon Bedrock AgentCore Browser 和 Playwright 操作 Support Center 页面，自动开一个 **Account and billing → Account → Security** 工单（用于联系 AWS CIRT）。界面一变就不提交，并发邮件转人工。
+AWS Basic 支持计划调不了 Support API。这个项目用 Amazon Bedrock AgentCore Browser 和 Playwright 操作 Support Center 页面，自动开一个 **Account and billing → Account → Security** 工单（用于联系 AWS CIRT），也能关单和查单。界面一变就不提交。
 
-> **只想用 AgentCore Browser 开单、关单，不要 Lambda、DynamoDB、SNS 这一套？** 看 [docs/BROWSER_ONLY.md](docs/BROWSER_ONLY.md)：里面有数据流、每一步的页面动作、最小代码、IAM 权限，以及调用方要自己处理的去重和重试。
+## 两种用法
 
-## Architecture
+| | 用法一：只用 AgentCore Browser | 用法二：完整部署 |
+|---|---|---|
+| 你拿走的东西 | `support_page.py`（加上可选的 `examples/browser_only.py`） | 整个仓库，用 Terraform 部署 |
+| 跑在哪 | 你自己的 Lambda / ECS / EC2 | 本仓库的 Lambda |
+| 去重、重试、失败通知 | 调用方自己做 | 已经做好（DynamoDB、两层重试、SNS 邮件、每日演练） |
+| 适合 | 已经有告警或工单系统，只缺"开 case"这一个动作 | 想直接拿来用 |
+
+## 用法一：只用 AgentCore Browser
+
+### 数据流
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as 调用方代码<br/>(你的 Lambda / ECS / EC2)
+    participant STS as AWS STS
+    participant FED as signin.aws.amazon.com<br/>联合登录接口
+    participant AC as AgentCore Browser<br/>(aws.browser.v1)
+    participant SC as Support Center 页面
+
+    C->>STS: AssumeRole(support-case-bot)
+    STS-->>C: 临时凭证（只有 AWSSupportAccess 权限）
+    C->>FED: getSigninToken(临时凭证)
+    FED-->>C: SigninToken → 拼出控制台免密登录链接
+    C->>AC: StartBrowserSession(超时 600 秒)
+    AC-->>C: sessionId
+    C->>AC: 用 SigV4 签名的 WebSocket 连接 CDP
+    C->>AC: page.goto(登录链接)
+    AC->>SC: 以 support-case-bot 角色身份进入控制台
+    Note over C,SC: 开单 / 关单 / 查单的页面步骤见第 2 节
+    SC-->>AC: 页面上的确认文字（case ID / Resolved / 列表行）
+    AC-->>C: Playwright 读回结果
+    C->>AC: StopBrowserSession
+```
+
+- 浏览器里不输密码，也不走 MFA：第 3、4 步用临时凭证换来一次性的登录链接。
+- 调用方和浏览器之间只有一条用 SigV4 签名的 WebSocket（第 7 步）。调用方不需要公网入口，本机也不用装 Chromium。
+
+### 开单、关单、查单在页面上做了什么
+
+| 操作 | 页面步骤 |
+|---|---|
+| 开单 | AI 描述框填描述 → Send → 等 **Create a case**（不超过 180 秒）→ 填 Subject，选 Account and billing / Account / Security / General question / Web → **回读校验** → Submit → 从 "You submitted support request N" 里取 case ID |
+| 关单 | 打开 `#/case/?displayId=<case ID>` → **Resolve case** → 等 "Support request resolved" |
+| 查单 | 打开 Support Cases 列表 → 在过滤框里搜 case ID 或者标题片段 → 读出这一行（含 Status） |
+
+每一步怎么定位元素、等多久、失败时抛什么异常，见 [docs/BROWSER_ONLY.md](docs/BROWSER_ONLY.md) 第 2 节。
+
+### 最小代码
+
+```python
+import support_page as sp
+
+ROLE = "arn:aws:iam::<账号>:role/support-case-bot"   # 只挂 AWSSupportAccess
+REGION = "us-west-2"
+
+with sp.console_page(ROLE, REGION, sp.SUPPORT_HOME) as page:          # 开单
+    subject = "Security incident: <简述> [req:<你的唯一ID>]"
+    form = sp.fill_form(page, subject, "<问题描述>")
+    sp.verify_form(page, form, subject)       # 不通过会抛 UiChanged：不要提交，转人工
+    case_id = sp.submit(page, form)           # 没看到确认会抛 SubmitUncertain：先查单再决定
+
+with sp.console_page(ROLE, REGION, f"https://support.console.aws.amazon.com/support/home#/case/?displayId={case_id}") as page:
+    sp.resolve_case(page)                     # 关单
+
+with sp.console_page(ROLE, REGION, sp.CASE_HISTORY) as page:
+    print(sp.find_case_row(page, case_id, polls=1))   # 查单 → {"status": "Resolved", ...}
+```
+
+依赖：`pip install boto3 bedrock-agentcore playwright`，不需要执行 `playwright install`。在 Lambda 里跑时还要带上 `libatomic.so.1`，`build.sh` 会自动处理。
+
+### 调用方要自己处理的事
+
+- **去重**：页面上不做去重，调用一次就开一单。在 Subject 里放唯一标记，自己记录这个标记有没有开过单。
+- **`UiChanged`**：不要重试，转人工。
+- **`SubmitUncertain`**：先用 `find_case_row` 按标记查，确认没开出来才重试。
+- **日志**：不要打印登录链接，里面带 SigninToken。
+
+调用方需要的 IAM 权限、成本和验证情况，见 [docs/BROWSER_ONLY.md](docs/BROWSER_ONLY.md) 第 5 到 7 节。
+
+## 用法二：完整部署（Lambda + DynamoDB + SNS）
+
+### Architecture
 
 主链路：`调用方（异步 Invoke）→ Lambda → STS AssumeRole → 控制台联合登录 → AgentCore Browser (Playwright over CDP) → Support Center 页面`
 
@@ -25,7 +107,7 @@ flowchart LR
     LB -.->|"Lambda 自身崩溃，重试用完<br/>on-failure 转发原始事件"| SNS
 ```
 
-## 一次开单请求的处理流程
+### 一次开单请求的处理流程
 
 ```mermaid
 flowchart TD
@@ -52,14 +134,14 @@ flowchart TD
     N -->|"否"| M2["截图 + 邮件转人工，记 MANUAL"]
 ```
 
-## Prerequisites
+### Prerequisites
 
 - Terraform 1.5+，AWS provider 6.x
 - Python 3.11+（只用于打包），`curl`、`zip`
 - 部署区域开通了 Bedrock AgentCore Browser（实测 `us-west-2`，用系统自带浏览器 `aws.browser.v1`，不用自己创建）
 - 部署用的凭证能创建 IAM、Lambda、S3、DynamoDB、SNS、EventBridge 资源
 
-## Deploy
+### Deploy
 
 ```bash
 # 1. 打 Lambda zip 包（依赖 + Lambda 运行环境缺的 libatomic，自动从 Amazon Linux 2023 仓库下载并核对 sha256）
@@ -74,7 +156,7 @@ cd infra && terraform init && AWS_REGION=us-west-2 terraform apply
 # 4. 去邮箱点 SNS 的订阅确认链接，不点就收不到失败通知
 ```
 
-## Verify it worked
+### Verify it worked
 
 不提交的验收（走完全部流程，最后不点 Submit）：
 
@@ -97,7 +179,7 @@ aws lambda invoke --region us-west-2 --invocation-type Event --function-name sup
 查一个 case 的状态（只读，Basic 计划调不了 DescribeCases API，所以从列表页读）：`--payload '{"mode":"status","case_id":"<case ID>"}'`
 → `{"case_id": "...", "subject": "...", "status": "Resolved", ...}`
 
-## Teardown
+### Teardown
 
 ```bash
 cd infra && AWS_REGION=us-west-2 terraform destroy
