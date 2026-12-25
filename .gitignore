@@ -1,0 +1,8 @@
+shots/
+__pycache__/
+*.log
+build/
+infra/.terraform/
+infra/*.tfstate*
+infra/terraform.tfvars
+infra/.terraform.lock.hcl

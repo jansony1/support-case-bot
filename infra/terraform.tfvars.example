@@ -1,0 +1,7 @@
+notify_emails = ["secops@example.com"]
+
+# 本地也要跑 open_case.py 时，把本地用的 IAM 角色 ARN 加进来；只走 Lambda 可以留空
+extra_trusted_principals = []
+
+# browser_region  = "us-west-2"
+# canary_schedule = "cron(0 1 * * ? *)"
